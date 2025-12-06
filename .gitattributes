@@ -1,0 +1,2 @@
+data/**/*.npy filter=lfs diff=lfs merge=lfs -text
+checkpoints/**/step_* filter=lfs diff=lfs merge=lfs -text

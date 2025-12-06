@@ -17,7 +17,7 @@ import coolname
 import hydra
 import pydantic
 from omegaconf import DictConfig
-from adam_atan2 import AdamATan2
+from adam_atan2_pytorch import AdamAtan2
 
 from puzzle_dataset import PuzzleDataset, PuzzleDatasetConfig, PuzzleDatasetMetadata
 from utils.functions import load_model_class, get_model_source_path
@@ -83,6 +83,8 @@ class PretrainConfig(pydantic.BaseModel):
     ema_rate: float = 0.999 # EMA-rate
     freeze_weights: bool = False # If True, freeze weights and only learn the embeddings
 
+    eval_max_batches: Optional[int] = None
+
 @dataclass
 class TrainState:
     model: nn.Module
@@ -147,9 +149,9 @@ def create_model(config: PretrainConfig, train_metadata: PuzzleDatasetMetadata, 
     # Optimizers and lr
     if config.arch.puzzle_emb_ndim == 0:
         optimizers = [
-            AdamATan2(
+            AdamAtan2(
                 model.parameters(),
-                lr=0,  # Needs to be set by scheduler
+                lr=1e-4,  # Needs to be set by scheduler
                 weight_decay=config.weight_decay,
                 betas=(config.beta1, config.beta2)
             )
@@ -161,7 +163,7 @@ def create_model(config: PretrainConfig, train_metadata: PuzzleDatasetMetadata, 
         optimizers = [
             CastedSparseEmbeddingSignSGD_Distributed(
                 model.model.puzzle_emb.buffers(),  # type: ignore
-                lr=0,  # Needs to be set by scheduler
+                lr=1e-4,  # Needs to be set by scheduler
                 weight_decay=config.puzzle_emb_weight_decay,
                 world_size=world_size
             )
@@ -173,13 +175,13 @@ def create_model(config: PretrainConfig, train_metadata: PuzzleDatasetMetadata, 
         optimizers = [
             CastedSparseEmbeddingSignSGD_Distributed(
                 model.model.puzzle_emb.buffers(),  # type: ignore
-                lr=0,  # Needs to be set by scheduler
+                lr=1e-4,  # Needs to be set by scheduler
                 weight_decay=config.puzzle_emb_weight_decay,
                 world_size=world_size
             ),
-            AdamATan2(
+            AdamAtan2(
                 model.parameters(),
-                lr=0,  # Needs to be set by scheduler
+                lr=1e-4,  # Needs to be set by scheduler
                 weight_decay=config.weight_decay,
                 betas=(config.beta1, config.beta2)
             )
@@ -371,7 +373,14 @@ def evaluate(
         carry = None
         processed_batches = 0
         
+        max_eval_batches = getattr(config, "eval_max_batches", None)
+
         for set_name, batch, global_batch_size in eval_loader:
+             # Respect eval_max_batches if set
+            if max_eval_batches is not None and processed_batches >= max_eval_batches:
+                if rank == 0:
+                    print(f"Reached eval_max_batches={max_eval_batches}, stopping eval early.")
+                break
             processed_batches += 1
             if rank == 0:
                 print(f"Processing batch {processed_batches}: {set_name}")
@@ -587,8 +596,37 @@ def launch(hydra_config: DictConfig):
     ema_helper = None
     if RANK == 0:
         progress_bar = tqdm.tqdm(total=train_state.total_steps)
-        wandb.init(project=config.project_name, name=config.run_name, config=config.model_dump(), settings=wandb.Settings(_disable_stats=True))  # type: ignore
-        wandb.log({"num_params": sum(x.numel() for x in train_state.model.parameters())}, step=0)
+        wandb.init(
+            project=config.project_name,
+            name=config.run_name,
+            config=config.model_dump(),
+            settings=wandb.Settings(_disable_stats=True),
+        )  # type: ignore
+
+        num_params = sum(x.numel() for x in train_state.model.parameters())
+        wandb.log({"num_params": num_params}, step=0)
+
+        # --- NEW: log effective depth / compute for this config ---
+        arch_cfg = config.arch.__pydantic_extra__  # type: ignore
+        H_cycles = int(arch_cfg.get("H_cycles", 1))
+        L_cycles = int(arch_cfg.get("L_cycles", 0))
+        L_layers = int(arch_cfg.get("L_layers", 1))
+        halt_max_steps = int(arch_cfg.get("halt_max_steps", 1))
+
+        # Effective depth per supervision step T(n+1) * nlayers
+        effective_depth = float(H_cycles * (L_cycles + 1) * L_layers)
+        # Upper bound on forward passes per example during training (no early halt)
+        max_fwd_per_example = float(halt_max_steps * H_cycles * (L_cycles + 1))
+
+        wandb.log(
+            {
+                "arch/effective_depth_per_step": effective_depth,
+                "arch/halt_max_steps": halt_max_steps,
+                "arch/max_fwd_passes_per_example": max_fwd_per_example,
+            },
+            step=0,
+        )
+        # ---------------------------------------------------------
         save_code_and_config(config)
     if config.ema:
         print('Setup EMA')
